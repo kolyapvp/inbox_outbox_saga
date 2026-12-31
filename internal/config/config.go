@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"os"
+	"time"
 
 	"github.com/ilyakaznacheev/cleanenv"
 )
@@ -16,8 +18,8 @@ type Config struct {
 }
 
 type App struct {
-	Name    string `yaml:"name" env:"APP_NAME" env-default:"project-api"`
-	Version string `yaml:"version" env:"APP_VERSION" env-default:"1.0.0"`
+	Name    string `yaml:"name" env:"APP_NAME" env-default:"inbox-outbox-saga"`
+	Version string `yaml:"version" env:"APP_VERSION" env-default:"0.1.0"`
 }
 
 type HTTP struct {
@@ -50,14 +52,27 @@ func New() (*Config, error) {
 	cfg := &Config{}
 
 	if err := cleanenv.ReadConfig("config.yaml", cfg); err != nil {
-		// fallback to env vars if file not found
 		if err := cleanenv.ReadEnv(cfg); err != nil {
 			return nil, fmt.Errorf("config error: %w", err)
 		}
-	} else {
-		// Allow env vars to override config file
-		cleanenv.ReadEnv(cfg)
+	} else if err := cleanenv.ReadEnv(cfg); err != nil {
+		return nil, fmt.Errorf("config env override error: %w", err)
 	}
 
 	return cfg, nil
+}
+
+// DemoStepDelay returns an optional artificial delay configured via DEMO_STEP_DELAY
+// (for example "2s") to make asynchronous saga transitions easier to observe in demos.
+// Defaults to 0 (no artificial delay).
+func DemoStepDelay() time.Duration {
+	raw := os.Getenv("DEMO_STEP_DELAY")
+	if raw == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0
+	}
+	return d
 }

@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"project/internal/infrastructure/postgres"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/postgres"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -21,7 +21,7 @@ func NewProcessedEventRepository(txManager *postgres.TxManager) *ProcessedEventR
 
 // SaveIfNotExists returns true if the event was saved (is new), false if it already existed.
 func (r *ProcessedEventRepository) SaveIfNotExists(ctx context.Context, tx pgx.Tx, eventID string) (bool, error) {
-	query := `
+	const query = `
 		INSERT INTO processed_events (event_id, processed_at)
 		VALUES ($1, NOW())
 		ON CONFLICT (event_id) DO NOTHING

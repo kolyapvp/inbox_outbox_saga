@@ -2,9 +2,10 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
-	"project/internal/domain/ticket"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/ticket"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -77,7 +78,7 @@ func (r *TicketRepository) GetByOrderID(ctx context.Context, orderID string) (*t
 		&t.Status, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("get ticket by order_id: %w", err)

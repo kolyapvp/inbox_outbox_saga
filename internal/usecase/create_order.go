@@ -3,26 +3,43 @@ package usecase
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"time"
 
-	"project/internal/domain/order"
-	"project/internal/domain/outbox"
-	"project/internal/infrastructure/postgres"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/order"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/outbox"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/postgres"
+	pkgoutbox "github.com/kolyapvp/inbox_outbox_saga/pkg/outbox"
 
 	"github.com/google/uuid"
 )
 
+// ErrInvalidInput indicates a client-side validation failure.
+var ErrInvalidInput = errors.New("invalid input")
+
+// OrderCreator persists a newly created order.
+type OrderCreator interface {
+	Create(ctx context.Context, o *order.Order) error
+}
+
+// OutboxWriter writes an outbox event inside the active transaction.
+type OutboxWriter interface {
+	Create(ctx context.Context, event *outbox.Event) error
+}
+
 type CreateOrder struct {
 	txManager  postgres.Transactor
-	orderRepo  *postgres.OrderRepository
-	outboxRepo *postgres.OutboxRepository
+	orderRepo  OrderCreator
+	outboxRepo OutboxWriter
 }
 
 func NewCreateOrder(
 	txManager postgres.Transactor,
-	orderRepo *postgres.OrderRepository,
-	outboxRepo *postgres.OutboxRepository,
+	orderRepo OrderCreator,
+	outboxRepo OutboxWriter,
 ) *CreateOrder {
 	return &CreateOrder{
 		txManager:  txManager,
@@ -42,6 +59,14 @@ type CreateOrderParams struct {
 }
 
 func (uc *CreateOrder) Execute(ctx context.Context, params CreateOrderParams) (string, error) {
+	if strings.TrimSpace(params.UserID) == "" {
+		return "", fmt.Errorf("%w: user_id is required", ErrInvalidInput)
+	}
+	if math.IsNaN(params.Amount) || math.IsInf(params.Amount, 0) || params.Amount <= 0 {
+		return "", fmt.Errorf("%w: amount must be positive", ErrInvalidInput)
+	}
+
+	now := time.Now().UTC()
 	newOrder := &order.Order{
 		ID:          uuid.New().String(),
 		UserID:      params.UserID,
@@ -52,11 +77,10 @@ func (uc *CreateOrder) Execute(ctx context.Context, params CreateOrderParams) (s
 		TravelDate:  params.Date,
 		TravelTime:  params.Time,
 		Airline:     params.Airline,
-		CreatedAt:   time.Now(),
-		UpdatedAt:   time.Now(),
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 
-	// Prepare outbox event
 	payload, err := json.Marshal(newOrder)
 	if err != nil {
 		return "", fmt.Errorf("marshal order: %w", err)
@@ -66,26 +90,21 @@ func (uc *CreateOrder) Execute(ctx context.Context, params CreateOrderParams) (s
 		ID:            uuid.New().String(),
 		EventType:     "OrderCreated",
 		Payload:       payload,
-		Status:        "new",
+		Status:        pkgoutbox.StatusNew,
 		CorrelationID: newOrder.ID,
-		CausationID:   "",
 		Producer:      "order-service",
-		CreatedAt:     time.Now(),
+		CreatedAt:     now,
 	}
 
-	// Execute in transaction
 	err = uc.txManager.WithinTransaction(ctx, func(txCtx context.Context) error {
-		if err := uc.orderRepo.Create(txCtx, newOrder); err != nil {
-			return err
+		if createErr := uc.orderRepo.Create(txCtx, newOrder); createErr != nil {
+			return createErr
 		}
-
-		if err := uc.outboxRepo.Create(txCtx, outboxEvent); err != nil {
-			return err
+		if outboxErr := uc.outboxRepo.Create(txCtx, outboxEvent); outboxErr != nil {
+			return outboxErr
 		}
-
 		return nil
 	})
-
 	if err != nil {
 		return "", fmt.Errorf("transaction failed: %w", err)
 	}

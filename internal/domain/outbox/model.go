@@ -2,21 +2,14 @@ package outbox
 
 import (
 	"context"
-	"time"
+
+	pkgoutbox "github.com/kolyapvp/inbox_outbox_saga/pkg/outbox"
 )
 
-type Event struct {
-	ID            string    `json:"id"`
-	EventType     string    `json:"event_type"`
-	Payload       []byte    `json:"payload"`
-	Status        string    `json:"status"`
-	CorrelationID string    `json:"correlation_id"`
-	CausationID   string    `json:"causation_id"`
-	Producer      string    `json:"producer"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
-}
+// Event aliases the reusable pkg/outbox.Event type.
+type Event = pkgoutbox.Event
 
+// Repository defines persistence operations used by application use cases.
 type Repository interface {
 	Create(ctx context.Context, event *Event) error
 	FetchBatch(ctx context.Context, limit int) ([]*Event, error)

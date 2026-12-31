@@ -3,23 +3,25 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"project/internal/application/factories/infrastructure"
-	"project/internal/config"
-	domainEvent "project/internal/domain/event"
-	"project/internal/domain/order"
-	"project/internal/domain/outbox"
-	"project/internal/domain/payment"
-	"project/internal/infrastructure/kafka"
-	"project/internal/infrastructure/postgres"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/application/factories/infrastructure"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/config"
+	domainEvent "github.com/kolyapvp/inbox_outbox_saga/internal/domain/event"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/order"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/outbox"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/payment"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/kafka"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/postgres"
+	pkginbox "github.com/kolyapvp/inbox_outbox_saga/pkg/inbox"
+	pkgoutbox "github.com/kolyapvp/inbox_outbox_saga/pkg/outbox"
 
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
@@ -27,12 +29,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-var (
-	paymentsProcessed = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "payment_service_events_processed_total",
-		Help: "The total number of processed events by payment service",
-	})
-)
+var paymentsProcessed = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "payment_service_events_processed_total",
+	Help: "The total number of processed events by payment service",
+})
 
 type paymentAuthorizedPayload struct {
 	OrderID    string  `json:"order_id"`
@@ -51,18 +51,14 @@ func main() {
 
 	cfg, err := config.New()
 	if err != nil {
-		logger.Error("Failed to load config, using defaults", "error", err)
+		logger.Error("failed to load config", "error", err)
+		os.Exit(1)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	go func() {
-		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.Handler())
-		logger.Info("Payment metrics listening on :9094")
-		http.ListenAndServe(":9094", mux)
-	}()
+	startMetricsServer(ctx, ":9094", logger)
 
 	infraFactory := infrastructure.NewFactory(cfg)
 	defer infraFactory.Close()
@@ -73,95 +69,87 @@ func main() {
 		os.Exit(1)
 	}
 
+	txManager := postgres.NewTxManager(pgPool)
 	inboxRepo := postgres.NewInboxRepository(pgPool)
 	outboxRepo := postgres.NewOutboxRepository(pgPool)
 	paymentRepo := postgres.NewPaymentRepository(pgPool)
 
+	const consumerName = "payment-service"
+	processor := pkginbox.NewProcessor(txManager, inboxRepo, consumerName)
+
 	groupID := cfg.Kafka.GroupID
 	if groupID == "" || groupID == "orders-consumer-group-1" {
-		groupID = "payment-service"
+		groupID = consumerName
 	}
 	kafkaConsumer := kafka.NewConsumer(cfg.Kafka.Brokers, cfg.Kafka.Topic, groupID)
-	defer kafkaConsumer.Close()
+	defer func() { _ = kafkaConsumer.Close() }()
 
-	consumerName := "payment-service"
-	logger.Info("Payment Service Started", "consumer", consumerName, "group_id", groupID, "topic", cfg.Kafka.Topic, "brokers", cfg.Kafka.Brokers)
+	demoDelay := config.DemoStepDelay()
+	logger.Info("payment service started",
+		"consumer", consumerName,
+		"group_id", groupID,
+		"topic", cfg.Kafka.Topic,
+		"brokers", cfg.Kafka.Brokers,
+	)
+
+	retryCfg := pkginbox.RetryConfig{MaxRetries: 5, BaseBackoff: 2 * time.Second, MaxBackoff: 32 * time.Second}
 
 	for {
 		msg, err := kafkaConsumer.FetchMessage(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				logger.Info("Payment Service stopping")
+				logger.Info("payment service stopping")
 				break
 			}
 			logger.Error("failed to fetch message", "error", err)
-			time.Sleep(1 * time.Second)
+			sleepCtx(ctx, time.Second)
 			continue
 		}
 
-		const maxRetries = 5
-		for attempt := 0; attempt <= maxRetries; attempt++ {
+		err = pkginbox.Retry(ctx, retryCfg, func(ctx context.Context, attempt int) error {
 			if attempt > 0 {
-				backoff := time.Duration(1<<attempt) * time.Second
-				logger.Info("Retry attempt", "attempt", attempt, "max", maxRetries, "backoff", backoff)
-				time.Sleep(backoff)
+				logger.Info("retrying message", "attempt", attempt, "max", retryCfg.MaxRetries)
+			}
+			var ev domainEvent.Message
+			if unmarshalErr := json.Unmarshal(msg.Value, &ev); unmarshalErr != nil {
+				logger.Error("failed to unmarshal event envelope; skipping", "error", unmarshalErr)
+				return nil
+			}
+			if ev.Type != "OrderCreated" {
+				return nil
 			}
 
-			processErr := func() error {
-				var ev domainEvent.Message
-				if err := json.Unmarshal(msg.Value, &ev); err != nil {
-					logger.Error("failed to unmarshal event envelope", "error", err)
-					return nil
+			var o order.Order
+			if payloadErr := json.Unmarshal(ev.Payload, &o); payloadErr != nil {
+				return fmt.Errorf("unmarshal order payload: %w", payloadErr)
+			}
+
+			var paymentID string
+			processed, procErr := processor.Process(ctx, pkginbox.Event{
+				Consumer:      consumerName,
+				EventID:       ev.ID,
+				EventType:     ev.Type,
+				CorrelationID: ev.CorrelationID,
+			}, func(txCtx context.Context) error {
+				if demoDelay > 0 {
+					sleepCtx(txCtx, demoDelay)
 				}
 
-				if ev.Type != "OrderCreated" {
-					return nil
-				}
-
-				logger.Info("Received event", "type", ev.Type, "correlation_id", ev.CorrelationID, "event_id", ev.ID)
-
-				tx, err := pgPool.Begin(ctx)
-				if err != nil {
-					return fmt.Errorf("begin tx: %w", err)
-				}
-				defer tx.Rollback(ctx)
-
-				isNew, err := inboxRepo.SaveIfNotExists(ctx, tx, consumerName, ev.ID, ev.Type, ev.CorrelationID)
-				if err != nil {
-					return fmt.Errorf("inbox save: %w", err)
-				}
-
-				if !isNew {
-					if err := tx.Commit(ctx); err != nil {
-						return fmt.Errorf("commit noop tx: %w", err)
-					}
-					return nil
-				}
-
-				var o order.Order
-				if err := json.Unmarshal(ev.Payload, &o); err != nil {
-					return fmt.Errorf("unmarshal order payload: %w", err)
-				}
-
-				// Simulate load (2-3s) to show cascading steps in UI
-				time.Sleep(2*time.Second + time.Duration(rand.Intn(1000))*time.Millisecond)
-
-				paymentID := uuid.New().String()
+				now := time.Now().UTC()
+				paymentID = uuid.New().String()
 				p := &payment.Payment{
 					ID:        paymentID,
 					OrderID:   o.ID,
 					Status:    "AUTHORIZED",
 					Amount:    o.TotalAmount,
-					CreatedAt: time.Now(),
-					UpdatedAt: time.Now(),
+					CreatedAt: now,
+					UpdatedAt: now,
+				}
+				if createErr := paymentRepo.Create(txCtx, p); createErr != nil {
+					return fmt.Errorf("create payment: %w", createErr)
 				}
 
-				ctxWithTx := context.WithValue(ctx, "tx", tx)
-				if err := paymentRepo.Create(ctxWithTx, p); err != nil {
-					return fmt.Errorf("create payment: %w", err)
-				}
-
-				payload, err := json.Marshal(paymentAuthorizedPayload{
+				payload, marshalErr := json.Marshal(paymentAuthorizedPayload{
 					OrderID:    o.ID,
 					PaymentID:  paymentID,
 					Amount:     o.TotalAmount,
@@ -171,47 +159,82 @@ func main() {
 					TravelTime: o.TravelTime,
 					Airline:    o.Airline,
 				})
-				if err != nil {
-					return fmt.Errorf("marshal PaymentAuthorized payload: %w", err)
+				if marshalErr != nil {
+					return fmt.Errorf("marshal PaymentAuthorized payload: %w", marshalErr)
 				}
 
 				outboxEvent := &outbox.Event{
 					ID:            uuid.New().String(),
 					EventType:     "PaymentAuthorized",
 					Payload:       payload,
-					Status:        "new",
+					Status:        pkgoutbox.StatusNew,
 					CorrelationID: o.ID,
 					CausationID:   ev.ID,
 					Producer:      consumerName,
-					CreatedAt:     time.Now(),
+					CreatedAt:     now,
 				}
-				if err := outboxRepo.Create(ctxWithTx, outboxEvent); err != nil {
-					return fmt.Errorf("create outbox event: %w", err)
+				if outboxErr := outboxRepo.Create(txCtx, outboxEvent); outboxErr != nil {
+					return fmt.Errorf("create outbox event: %w", outboxErr)
 				}
-
-				if err := tx.Commit(ctx); err != nil {
-					return fmt.Errorf("commit tx: %w", err)
-				}
-
-				paymentsProcessed.Inc()
-				logger.Info("Payment authorized", "order_id", o.ID, "event_id", ev.ID, "payment_id", paymentID)
 				return nil
-			}()
+			})
+			if procErr != nil {
+				return procErr
+			}
 
-			if processErr == nil {
-				if err := kafkaConsumer.CommitMessages(ctx, msg); err != nil {
-					logger.Error("failed to commit kafka message", "error", err)
-				}
+			if processed {
+				paymentsProcessed.Inc()
+				logger.Info("payment authorized",
+					"order_id", o.ID,
+					"event_id", ev.ID,
+					"payment_id", paymentID,
+				)
+			}
+			return nil
+		})
+
+		if err != nil {
+			if ctx.Err() != nil {
 				break
 			}
-
-			logger.Error("Processing failed", "error", processErr)
-			if attempt == maxRetries {
-				logger.Error("DLQ: Dropping message after retries", "retries", maxRetries, "error", processErr)
-				if err := kafkaConsumer.CommitMessages(ctx, msg); err != nil {
-					logger.Error("failed to commit drop to kafka", "error", err)
-				}
-			}
+			logger.Error("DLQ: dropping message after retries", "retries", retryCfg.MaxRetries, "error", err)
 		}
+
+		if commitErr := kafkaConsumer.CommitMessages(ctx, msg); commitErr != nil {
+			logger.Error("failed to commit kafka message", "error", commitErr)
+		}
+	}
+}
+
+func startMetricsServer(ctx context.Context, addr string, logger *slog.Logger) {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		logger.Info("payment metrics listening", "addr", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("metrics server error", "addr", addr, "error", err)
+		}
+	}()
+	context.AfterFunc(ctx, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	})
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
 	}
 }

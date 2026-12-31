@@ -1,47 +1,57 @@
 package api
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
 
-	"project/internal/api/middleware"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/api/middleware"
 
 	"github.com/go-chi/chi/v5"
-	ChiMiddleware "github.com/go-chi/chi/v5/middleware"
+	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 )
 
 func NewRouter(h *Handlers, redisClient *redis.Client) http.Handler {
+	var idemStore middleware.IdempotencyStore
+	if redisClient != nil {
+		idemStore = middleware.NewRedisIdempotencyStore(redisClient)
+	}
+	return NewRouterWithStore(h, idemStore)
+}
+
+func NewRouterWithStore(h *Handlers, idemStore middleware.IdempotencyStore) http.Handler {
 	r := chi.NewRouter()
 
-	r.Use(ChiMiddleware.Logger)
-	r.Use(ChiMiddleware.Recoverer)
-	r.Use(ChiMiddleware.RequestID)
+	r.Use(chimiddleware.Logger)
+	r.Use(chimiddleware.Recoverer)
+	r.Use(chimiddleware.RequestID)
 
-	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+	r.Get("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
+		_, _ = w.Write([]byte("OK"))
 	})
 
-	r.Route("/api/v1", func(r chi.Router) {
-		// Add domain routes here
-		// r.Mount("/users", userRouter)
-	})
+	if idemStore != nil {
+		r.With(middleware.IdempotencyWithStore(idemStore)).Post("/orders", h.CreateOrder)
+	} else {
+		r.Post("/orders", h.CreateOrder)
+	}
 
-	// Idempotent Order Creation
-	r.With(middleware.Idempotency(redisClient)).Post("/orders", h.CreateOrder)
-
-	// Cached Order Get
 	r.Get("/orders/{id}", h.GetOrder)
 	r.Get("/orders/{id}/workflow", h.GetWorkflow)
-
-	// Refund Order (Idempotent by nature of state machine usually, but could add middleware)
 	r.Post("/orders/{id}/refund", h.RefundOrder)
 
 	r.Handle("/metrics", promhttp.Handler())
 
-	log.Println("Registered routes: POST /orders (Idempotent), GET /orders/{id} (Cached), GET /metrics")
+	slog.Info("registered API routes", "routes", []string{
+		"GET /health",
+		"POST /orders",
+		"GET /orders/{id}",
+		"GET /orders/{id}/workflow",
+		"POST /orders/{id}/refund",
+		"GET /metrics",
+	})
 
 	return r
 }

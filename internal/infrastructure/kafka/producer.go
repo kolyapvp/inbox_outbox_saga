@@ -32,6 +32,11 @@ func NewProducer(cfg Config) *Producer {
 	return &Producer{writer: w}
 }
 
+// Publish satisfies pkg/outbox.Publisher.
+func (p *Producer) Publish(ctx context.Context, key, value []byte) error {
+	return p.SendMessage(ctx, key, value)
+}
+
 func (p *Producer) SendMessage(ctx context.Context, key, value []byte) error {
 	err := p.writer.WriteMessages(ctx,
 		kafka.Message{

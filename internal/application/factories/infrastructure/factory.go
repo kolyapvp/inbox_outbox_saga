@@ -3,20 +3,21 @@ package infrastructure
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
-	"project/internal/config"
-	"project/internal/infrastructure/postgres"
-	"project/internal/infrastructure/redis"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/config"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/postgres"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/redis"
 
-	pgxpool "github.com/jackc/pgx/v5/pgxpool"
-	go_redis "github.com/redis/go-redis/v9"
+	"github.com/jackc/pgx/v5/pgxpool"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 type Factory struct {
 	cfg      *config.Config
 	pgPool   *pgxpool.Pool
-	redisCli *go_redis.Client
+	redisCli *goredis.Client
 }
 
 func NewFactory(cfg *config.Config) *Factory {
@@ -33,8 +34,8 @@ func (f *Factory) Postgres(ctx context.Context) (*pgxpool.Pool, error) {
 	var pool *pgxpool.Pool
 	var err error
 
-	// Retry connection up to 5 times
-	for i := 0; i < 5; i++ {
+	const maxAttempts = 5
+	for i := range maxAttempts {
 		pool, err = postgres.NewClient(ctx, postgres.Config{
 			Host:     f.cfg.Postgres.Host,
 			Port:     f.cfg.Postgres.Port,
@@ -45,8 +46,20 @@ func (f *Factory) Postgres(ctx context.Context) (*pgxpool.Pool, error) {
 		if err == nil {
 			break
 		}
-		fmt.Printf("Failed to connect to postgres (attempt %d/5): %v. Retrying in 2s...\n", i+1, err)
-		time.Sleep(2 * time.Second)
+		slog.Warn("failed to connect to postgres, retrying",
+			"attempt", i+1,
+			"max_attempts", maxAttempts,
+			"error", err,
+		)
+		if i < maxAttempts-1 {
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, fmt.Errorf("postgres connect canceled: %w", ctx.Err())
+			case <-timer.C:
+			}
+		}
 	}
 
 	if err != nil {
@@ -57,7 +70,7 @@ func (f *Factory) Postgres(ctx context.Context) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-func (f *Factory) Redis(ctx context.Context) (*go_redis.Client, error) {
+func (f *Factory) Redis(ctx context.Context) (*goredis.Client, error) {
 	if f.redisCli != nil {
 		return f.redisCli, nil
 	}
@@ -78,6 +91,6 @@ func (f *Factory) Close() {
 		f.pgPool.Close()
 	}
 	if f.redisCli != nil {
-		f.redisCli.Close()
+		_ = f.redisCli.Close()
 	}
 }

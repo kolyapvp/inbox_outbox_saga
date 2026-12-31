@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"project/internal/infrastructure/postgres"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/order"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -24,12 +24,17 @@ type OrderDTO struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-type GetOrder struct {
-	redisClient *redis.Client
-	orderRepo   *postgres.OrderRepository
+// OrderGetter fetches an order by ID.
+type OrderGetter interface {
+	GetByID(ctx context.Context, id string) (*order.Order, error)
 }
 
-func NewGetOrder(redisClient *redis.Client, orderRepo *postgres.OrderRepository) *GetOrder {
+type GetOrder struct {
+	redisClient *redis.Client
+	orderRepo   OrderGetter
+}
+
+func NewGetOrder(redisClient *redis.Client, orderRepo OrderGetter) *GetOrder {
 	return &GetOrder{
 		redisClient: redisClient,
 		orderRepo:   orderRepo,
@@ -42,9 +47,9 @@ func (uc *GetOrder) Execute(ctx context.Context, orderID string) (*OrderDTO, err
 	if uc.redisClient != nil {
 		val, err := uc.redisClient.Get(ctx, cacheKey).Result()
 		if err == nil {
-			var order OrderDTO
-			if err := json.Unmarshal([]byte(val), &order); err == nil {
-				return &order, nil
+			var cached OrderDTO
+			if err := json.Unmarshal([]byte(val), &cached); err == nil {
+				return &cached, nil
 			}
 		}
 	}
@@ -54,7 +59,7 @@ func (uc *GetOrder) Execute(ctx context.Context, orderID string) (*OrderDTO, err
 		return nil, fmt.Errorf("get order: %w", err)
 	}
 
-	order := &OrderDTO{
+	dto := &OrderDTO{
 		ID:          dbOrder.ID,
 		UserID:      dbOrder.UserID,
 		TotalAmount: dbOrder.TotalAmount,
@@ -68,10 +73,11 @@ func (uc *GetOrder) Execute(ctx context.Context, orderID string) (*OrderDTO, err
 	}
 
 	if uc.redisClient != nil {
-		data, _ := json.Marshal(order)
-		// TTL reduced to 1 second to allow quick status updates
-		uc.redisClient.Set(ctx, cacheKey, data, 1*time.Second)
+		if data, err := json.Marshal(dto); err == nil {
+			// Short TTL (1s) so saga state transitions become visible quickly.
+			_ = uc.redisClient.Set(ctx, cacheKey, data, time.Second).Err()
+		}
 	}
 
-	return order, nil
+	return dto, nil
 }

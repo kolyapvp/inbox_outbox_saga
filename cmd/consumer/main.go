@@ -1,22 +1,24 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"project/internal/application/factories/infrastructure"
-	"project/internal/config"
-	domainEvent "project/internal/domain/event"
-	"project/internal/infrastructure/kafka"
-	"project/internal/infrastructure/postgres"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/application/factories/infrastructure"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/config"
+	domainEvent "github.com/kolyapvp/inbox_outbox_saga/internal/domain/event"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/kafka"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/postgres"
+	pkginbox "github.com/kolyapvp/inbox_outbox_saga/pkg/inbox"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -36,29 +38,20 @@ var (
 )
 
 func main() {
-	// Initialize structured JSON logger
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	// Load config
 	cfg, err := config.New()
 	if err != nil {
-		logger.Error("Failed to load config, using defaults", "error", err)
+		logger.Error("failed to load config", "error", err)
+		os.Exit(1)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// Metrics Server
-	// Metrics Server
-	go func() {
-		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.Handler())
-		logger.Info("Consumer metrics listening on :9091")
-		http.ListenAndServe(":9091", mux)
-	}()
+	startMetricsServer(ctx, ":9091", logger)
 
-	// Infrastructure (Postgres)
 	infraFactory := infrastructure.NewFactory(cfg)
 	defer infraFactory.Close()
 
@@ -68,119 +61,135 @@ func main() {
 		os.Exit(1)
 	}
 
+	txManager := postgres.NewTxManager(pgPool)
 	inboxRepo := postgres.NewInboxRepository(pgPool)
 	orderRepo := postgres.NewOrderRepository(pgPool)
 
-	// Kafka Consumer
-	groupID := cfg.Kafka.GroupID
-	if groupID == "" {
-		groupID = "order-service"
-	}
-	kafkaConsumer := kafka.NewConsumer(cfg.Kafka.Brokers, cfg.Kafka.Topic, groupID)
-	defer kafkaConsumer.Close()
+	const consumerName = "order-service"
+	processor := pkginbox.NewProcessor(txManager, inboxRepo, consumerName)
 
-	consumerName := "order-service"
-	logger.Info("Order Consumer Started", "consumer", consumerName, "group_id", groupID, "topic", cfg.Kafka.Topic, "brokers", cfg.Kafka.Brokers)
+	groupID := cmp.Or(cfg.Kafka.GroupID, consumerName)
+	kafkaConsumer := kafka.NewConsumer(cfg.Kafka.Brokers, cfg.Kafka.Topic, groupID)
+	defer func() { _ = kafkaConsumer.Close() }()
+
+	demoDelay := config.DemoStepDelay()
+	logger.Info("order consumer started",
+		"consumer", consumerName,
+		"group_id", groupID,
+		"topic", cfg.Kafka.Topic,
+		"brokers", cfg.Kafka.Brokers,
+	)
+
+	retryCfg := pkginbox.RetryConfig{MaxRetries: 5, BaseBackoff: 2 * time.Second, MaxBackoff: 32 * time.Second}
 
 	for {
 		msg, err := kafkaConsumer.FetchMessage(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				logger.Info("Order Consumer stopping")
+				logger.Info("order consumer stopping")
 				break
 			}
 			logger.Error("failed to fetch message", "error", err)
-			time.Sleep(1 * time.Second)
+			sleepCtx(ctx, time.Second)
 			continue
 		}
 
-		// Retry Loop
-		const maxRetries = 5
-		for attempt := 0; attempt <= maxRetries; attempt++ {
+		err = pkginbox.Retry(ctx, retryCfg, func(ctx context.Context, attempt int) error {
 			if attempt > 0 {
-				backoff := time.Duration(1<<attempt) * time.Second
-				logger.Info("Retry attempt", "attempt", attempt, "max", maxRetries, "backoff", backoff)
-				time.Sleep(backoff)
+				logger.Info("retrying message", "attempt", attempt, "max", retryCfg.MaxRetries)
+			}
+			started := time.Now()
+			var ev domainEvent.Message
+			if unmarshalErr := json.Unmarshal(msg.Value, &ev); unmarshalErr != nil {
+				logger.Error("failed to unmarshal event envelope; skipping", "error", unmarshalErr)
+				return nil
 			}
 
-			processErr := func() error {
-				started := time.Now()
-				var ev domainEvent.Message
-				if err := json.Unmarshal(msg.Value, &ev); err != nil {
-					// Not our envelope (or corrupt). Commit and move on.
-					logger.Error("failed to unmarshal event envelope", "error", err)
-					return nil
+			var targetStatus string
+			switch ev.Type {
+			case "PaymentAuthorized":
+				targetStatus = "PAYMENT_AUTHORIZED"
+			case "TicketIssued":
+				targetStatus = "TICKET_ISSUED"
+			case "PaymentFailed":
+				targetStatus = "CANCELLED"
+			default:
+				return nil
+			}
+
+			processed, procErr := processor.Process(ctx, pkginbox.Event{
+				Consumer:      consumerName,
+				EventID:       ev.ID,
+				EventType:     ev.Type,
+				CorrelationID: ev.CorrelationID,
+			}, func(txCtx context.Context) error {
+				if demoDelay > 0 {
+					sleepCtx(txCtx, demoDelay)
 				}
-
-				switch ev.Type {
-				case "PaymentAuthorized", "TicketIssued", "PaymentFailed":
-					// handled below
-				default:
-					return nil
+				if updateErr := orderRepo.UpdateStatus(txCtx, ev.CorrelationID, targetStatus); updateErr != nil {
+					return fmt.Errorf("update order status: %w", updateErr)
 				}
+				return nil
+			})
+			if procErr != nil {
+				return procErr
+			}
 
-				tx, err := pgPool.Begin(ctx)
-				if err != nil {
-					return fmt.Errorf("begin tx: %w", err)
-				}
-				defer tx.Rollback(ctx)
-
-				isNew, err := inboxRepo.SaveIfNotExists(ctx, tx, consumerName, ev.ID, ev.Type, ev.CorrelationID)
-				if err != nil {
-					return fmt.Errorf("inbox save: %w", err)
-				}
-
-				if !isNew {
-					if err := tx.Commit(ctx); err != nil {
-						return fmt.Errorf("commit noop tx: %w", err)
-					}
-					return nil
-				}
-
-				ctxWithTx := context.WithValue(ctx, "tx", tx)
-
-				// Simulate load (2-3s) to make the saga feel cascading
-				time.Sleep(2*time.Second + time.Duration(rand.Intn(1000))*time.Millisecond)
-
-				switch ev.Type {
-				case "PaymentAuthorized":
-					if err := orderRepo.UpdateStatus(ctxWithTx, ev.CorrelationID, "PAYMENT_AUTHORIZED"); err != nil {
-						return fmt.Errorf("update order status: %w", err)
-					}
-				case "TicketIssued":
-					if err := orderRepo.UpdateStatus(ctxWithTx, ev.CorrelationID, "TICKET_ISSUED"); err != nil {
-						return fmt.Errorf("update order status: %w", err)
-					}
-				case "PaymentFailed":
-					if err := orderRepo.UpdateStatus(ctxWithTx, ev.CorrelationID, "CANCELLED"); err != nil {
-						return fmt.Errorf("update order status: %w", err)
-					}
-				}
-
-				if err := tx.Commit(ctx); err != nil {
-					return fmt.Errorf("commit tx: %w", err)
-				}
-
+			if processed {
 				processingDuration.Observe(time.Since(started).Seconds())
 				ordersProcessed.Inc()
-				logger.Info("Order state updated", "type", ev.Type, "correlation_id", ev.CorrelationID, "event_id", ev.ID)
-				return nil
-			}()
+				logger.Info("order state updated",
+					"type", ev.Type,
+					"status", targetStatus,
+					"correlation_id", ev.CorrelationID,
+					"event_id", ev.ID,
+				)
+			}
+			return nil
+		})
 
-			if processErr == nil {
-				if err := kafkaConsumer.CommitMessages(ctx, msg); err != nil {
-					logger.Error("failed to commit kafka message", "error", err)
-				}
+		if err != nil {
+			if ctx.Err() != nil {
 				break
 			}
-
-			logger.Error("Processing failed", "error", processErr)
-			if attempt == maxRetries {
-				logger.Error("DLQ: Dropping message after retries", "retries", maxRetries, "error", processErr)
-				if err := kafkaConsumer.CommitMessages(ctx, msg); err != nil {
-					logger.Error("failed to commit drop to kafka", "error", err)
-				}
-			}
+			logger.Error("DLQ: dropping message after retries", "retries", retryCfg.MaxRetries, "error", err)
 		}
+
+		if commitErr := kafkaConsumer.CommitMessages(ctx, msg); commitErr != nil {
+			logger.Error("failed to commit kafka message", "error", commitErr)
+		}
+	}
+}
+
+func startMetricsServer(ctx context.Context, addr string, logger *slog.Logger) {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		logger.Info("consumer metrics listening", "addr", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("metrics server error", "addr", addr, "error", err)
+		}
+	}()
+	context.AfterFunc(ctx, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	})
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
 	}
 }

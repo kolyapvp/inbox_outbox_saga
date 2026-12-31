@@ -2,57 +2,34 @@ package postgres
 
 import (
 	"context"
-	"fmt"
+	"errors"
+
+	outboxpgx "github.com/kolyapvp/inbox_outbox_saga/pkg/outbox/pgxstore"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type Transactor interface {
-	WithinTransaction(ctx context.Context, tFunc func(ctx context.Context) error) error
-}
+// ErrNotFound is returned when a requested entity does not exist in PostgreSQL.
+var ErrNotFound = errors.New("not found")
 
-type TxManager struct {
-	pool *pgxpool.Pool
-}
+// Transactor executes a callback inside a single database transaction.
+type Transactor = outboxpgx.Transactor
 
+// TxManager manages PostgreSQL transactions with safe commit/rollback handling.
+type TxManager = outboxpgx.TxManager
+
+// NewTxManager creates a TxManager backed by pool.
 func NewTxManager(pool *pgxpool.Pool) *TxManager {
-	return &TxManager{pool: pool}
+	return outboxpgx.NewTxManager(pool)
 }
 
-// WithinTransaction executes a function within a transaction.
-// It injects the tx into the context.
-func (tm *TxManager) WithinTransaction(ctx context.Context, tFunc func(ctx context.Context) error) error {
-	tx, err := tm.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
-	}
-
-	// Defer rollback in case of panic or error
-	defer func() {
-		if p := recover(); p != nil {
-			_ = tx.Rollback(ctx)
-			panic(p)
-		} else if err != nil {
-			_ = tx.Rollback(ctx)
-		} else {
-			err = tx.Commit(ctx)
-		}
-	}()
-
-	// Inject transaction into context
-	// In a real project, use a custom key type to avoid collisions
-	ctxWithTx := context.WithValue(ctx, "tx", tx)
-
-	err = tFunc(ctxWithTx)
-	return err
+// WithTx attaches tx to ctx using a collision-free context key.
+func WithTx(ctx context.Context, tx pgx.Tx) context.Context {
+	return outboxpgx.WithTx(ctx, tx)
 }
 
-// GetTx retrieves the transaction from context, or nil if not present.
-// This allows repositories to support both transactional and non-transactional modes.
+// GetTx retrieves a transaction from ctx, or nil if none is active.
 func GetTx(ctx context.Context) pgx.Tx {
-	if tx, ok := ctx.Value("tx").(pgx.Tx); ok {
-		return tx
-	}
-	return nil
+	return outboxpgx.TxFromContext(ctx)
 }

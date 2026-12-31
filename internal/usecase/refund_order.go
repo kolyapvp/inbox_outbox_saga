@@ -4,24 +4,31 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
-	"project/internal/domain/outbox"
-	"project/internal/infrastructure/postgres"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/outbox"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/infrastructure/postgres"
+	pkgoutbox "github.com/kolyapvp/inbox_outbox_saga/pkg/outbox"
 
 	"github.com/google/uuid"
 )
 
+// OrderStatusUpdater updates an order's status inside the active transaction.
+type OrderStatusUpdater interface {
+	UpdateStatus(ctx context.Context, id string, status string) error
+}
+
 type RefundOrder struct {
 	txManager  postgres.Transactor
-	orderRepo  *postgres.OrderRepository
-	outboxRepo *postgres.OutboxRepository
+	orderRepo  OrderStatusUpdater
+	outboxRepo OutboxWriter
 }
 
 func NewRefundOrder(
 	txManager postgres.Transactor,
-	orderRepo *postgres.OrderRepository,
-	outboxRepo *postgres.OutboxRepository,
+	orderRepo OrderStatusUpdater,
+	outboxRepo OutboxWriter,
 ) *RefundOrder {
 	return &RefundOrder{
 		txManager:  txManager,
@@ -42,11 +49,15 @@ type RefundEvent struct {
 }
 
 func (uc *RefundOrder) Execute(ctx context.Context, params RefundOrderParams) error {
-	// Prepare outbox event
+	if strings.TrimSpace(params.OrderID) == "" {
+		return fmt.Errorf("%w: order_id is required", ErrInvalidInput)
+	}
+
+	now := time.Now().UTC()
 	eventPayload := RefundEvent{
 		OrderID:   params.OrderID,
 		Reason:    params.Reason,
-		Timestamp: time.Now(),
+		Timestamp: now,
 	}
 
 	payload, err := json.Marshal(eventPayload)
@@ -58,28 +69,21 @@ func (uc *RefundOrder) Execute(ctx context.Context, params RefundOrderParams) er
 		ID:            uuid.New().String(),
 		EventType:     "RefundInitiated",
 		Payload:       payload,
-		Status:        "new",
+		Status:        pkgoutbox.StatusNew,
 		CorrelationID: params.OrderID,
-		CausationID:   "",
 		Producer:      "order-service",
-		CreatedAt:     time.Now(),
+		CreatedAt:     now,
 	}
 
-	// Execute in transaction
 	err = uc.txManager.WithinTransaction(ctx, func(txCtx context.Context) error {
-		// 1. Update Order Status
-		if err := uc.orderRepo.UpdateStatus(txCtx, params.OrderID, "REFUND_PENDING"); err != nil {
-			return err
+		if updateErr := uc.orderRepo.UpdateStatus(txCtx, params.OrderID, "REFUND_PENDING"); updateErr != nil {
+			return updateErr
 		}
-
-		// 2. Save Outbox Event
-		if err := uc.outboxRepo.Create(txCtx, outboxEvent); err != nil {
-			return err
+		if outboxErr := uc.outboxRepo.Create(txCtx, outboxEvent); outboxErr != nil {
+			return outboxErr
 		}
-
 		return nil
 	})
-
 	if err != nil {
 		return fmt.Errorf("transaction failed: %w", err)
 	}

@@ -1,178 +1,171 @@
-# Учебный проект
+# inbox_outbox_saga
 
-Этот проект является тренировочной реализацией. Он демонстрирует устойчивую, событийно-ориентированную архитектуру обработки заказов с симуляцией хаоса (сбоев).
+[![CI](https://github.com/kolyapvp/inbox_outbox_saga/actions/workflows/ci.yml/badge.svg)](https://github.com/kolyapvp/inbox_outbox_saga/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/kolyapvp/inbox_outbox_saga.svg)](https://pkg.go.dev/github.com/kolyapvp/inbox_outbox_saga)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Особенности
-- **Чистая архитектура (Clean Architecture)**: Domain, Usecase, Infrastructure (DI на фабриках).
-- **Хранилище**: PostgreSQL (pgxpool) с поддержкой транзакций.
-- **Очереди сообщений**: Kafka (Паттерн Transactional Outbox).
-- **Транспорт**: REST API и gRPC (Скелет).
-- **Инфраструктура**: Docker Compose, Kubernetes манифесты, HPA.
-- **Управление секретами**: HashiCorp Vault + External Secrets Operator (ESO).
-- **Надежность**: Идемпотентный Consumer (защита от дубликатов сообщений) и Transactional Outbox.
-- **Производительность**: Оптимизированные SQL-запросы (индексы) и кэширование в Redis.
-- **API**: Idempotency Key Middleware для защиты от повторных списаний.
+Reusable Go packages (`pkg/outbox`, `pkg/inbox`) and a runnable microservices reference architecture implementing **Transactional Outbox**, **Idempotent Inbox**, and **Choreography Saga** over **PostgreSQL (`pgx/v5`)**, **Kafka**, and **Redis**.
 
+---
 
+## Why This Exists
 
+Distributed event-driven systems fail in predictable ways:
 
-## Схема работы (System Workflow)
+1. **Dual-write inconsistency:** committing to PostgreSQL succeeds, but publishing to Kafka fails (or vice versa).
+2. **Duplicate message delivery:** at-least-once broker delivery causes payments or tickets to be created twice.
+3. **Crashed relay workers:** events claimed for publishing get stuck forever in `processing`.
+4. **Retry storms & blind client retries:** retrying `POST /orders` after a network timeout duplicates orders.
 
-![Architecture Diagram](docs/assets/architecture_workflow_v2.png)
+`inbox_outbox_saga` addresses all four with small, composable Go packages you can import directly via `go get`, backed by a complete multi-service saga demo.
 
-## Как это работает?
+---
 
-Мы используем паттерн **Transactional Outbox**, чтобы ничего не потерять.
+## Architecture
 
-Представьте, что вы покупаете билет на самолет. Система должна сделать две вещи:
-1.  Записать место за вами в Базе Данных (чтобы его не занял кто-то другой).
-2.  Отправить вам билет на почту (сообщение в Kafka).
+![Architecture Workflow](docs/assets/architecture_workflow_v2.png)
 
-**Проблема**:
-Если мы запишем место, но интернет моргнет, и билет не уйдет — вы расстроитесь. Если билет уйдет, но место не запишется — придут два человека на одно место.
+### Saga Flow (`OrderCreated` -> `PaymentAuthorized` -> `TicketIssued`)
 
-**Решение**:
-Мы делаем всё через "Исходящие" (как письма на почте).
+1. **API (`cmd/api`)**: validates the request, enforces HTTP `Idempotency-Key` (Redis), and atomically writes the order + `OrderCreated` outbox row in a single PostgreSQL transaction.
+2. **Outbox Relay (`cmd/worker` / `pkg/outbox`)**: polls `outbox` using `FOR UPDATE SKIP LOCKED`, reclaims rows stuck in `processing`, publishes JSON envelopes to Kafka, and transitions rows to `processed` (or back to `new` on failure).
+3. **Payment Service (`cmd/payment` / `pkg/inbox`)**: consumes `OrderCreated` with per-consumer inbox deduplication (`ON CONFLICT (consumer, event_id) DO NOTHING`), records the payment, and writes `PaymentAuthorized` to `outbox` in the same transaction.
+4. **Ticket Service (`cmd/ticket` / `pkg/inbox`)**: consumes `PaymentAuthorized` idempotently, issues the ticket, and writes `TicketIssued` to `outbox`.
+5. **Order Consumer (`cmd/consumer` / `pkg/inbox`)**: consumes saga progress events idempotently and updates the order state (`PAYMENT_AUTHORIZED` -> `TICKET_ISSUED` / `CANCELLED`).
 
-1.  **Создание заказа (API)**:
-    - Когда приходит заказ, API делает запись в БД: "Заказ создан".
-    - В **той же самой** транзакции (одновременно) оно пишет запись в соседнюю таблицу `outbox` (Исходящие): "Нужно отправить событие".
-    - *Почему это круто?* База данных гарантирует: либо запишутся **обе** записи, либо **ни одной**. Ситуация "заказ есть, а события нет" невозможна.
+---
 
-2.  **Отправка (Worker)**:
-    - Есть специальный сервис-почтальон (**Worker**).
-    - Он постоянно проверяет таблицу `outbox`: "Есть новые письма?".
-    - Если есть, он берет их и отправляет в Kafka (наш почтовый ящик).
-    - *Симуляция сбоев (Chaos)*: Наш почтальон иногда специально "роняет письма" (с вероятностью 20%), чтобы мы могли проверить, что система надежная и попытается отправить их снова.
+## Reusable Go Packages
 
-3.  **Обработка (Consumer) — Умный получатель**:
-    - Сервис-получатель (**Consumer**) следит за ящиком Kafka.
-    - **Идемпотентность (Защита от дублей)**:
-      - У него есть "Блокнот" (таблица `inbox_events` в БД).
-      - Получив письмо, он сначала смотрит в блокнот: *"Я уже обрабатывал этот номер заказа?"*.
-      - Если **ДА**: Он просто выкидывает письмо (игнорирует дубль).
-      - Если **НЕТ**: Он выполняет работу, а потом записывает номер в блокнот.
-    - **Настойчивость (Retry & DLQ)**:
-      - Если при обработке произошла ошибка (например, БД "моргнула"), он не сдается.
-      - Он попробует снова через 1 сек, потом через 2, 4, 8... (Exponential Backoff).
-      - Если после 5 попыток всё равно не вышло, он отложит письмо в "Ящик проблемных писем" (**Dead Letter Queue**), чтобы не стопорить остальные, и пойдет дальше.
-    - Это гарантирует, что даже если письмо придет дважды или что-то сломается, мы обработаем всё корректно и ничего не потеряем.
+Install the library packages in your own Go 1.26+ project:
 
-## Saga (Choreography) + Визуал на фронте
+```bash
+go get github.com/kolyapvp/inbox_outbox_saga@v0.1.0
+```
 
-Проект расширен демонстрацией **Saga Choreography** (без оркестратора):
+### `pkg/outbox` & `pkg/outbox/pgxstore`
 
-- Цепочка событий: `OrderCreated` -> `PaymentAuthorized` -> `TicketIssued`.
-- Участники саги (отдельные consumer-group):
-  - `payment-service`: обрабатывает `OrderCreated`, пишет `payments`, публикует `PaymentAuthorized` через `outbox`.
-  - `ticket-service`: обрабатывает `PaymentAuthorized`, пишет `tickets`, публикует `TicketIssued` через `outbox`.
-  - `order-service` (consumer): обрабатывает `TicketIssued` и переводит заказ в финальный статус.
-- Для учебного визуала добавлен endpoint: `GET /orders/{id}/workflow` (на фронте: `/api/orders/{id}/workflow`), который возвращает состояние заказа + события `outbox`/`inbox`.
+- **Broker-agnostic relay (`outbox.Relay`)**: configurable polling interval, batch size, per-message publish timeout, observability hooks (`OnPublished`, `OnError`, `OnReclaimed`), and automatic stuck-event reclamation (`StuckReclaimer`).
+- **PostgreSQL store (`pgxstore.Store` & `pgxstore.TxManager`)**: `FOR UPDATE SKIP LOCKED` batch claiming, collision-free context transaction propagation (`WithTx` / `TxFromContext`), and safe commit/rollback error propagation.
 
+```go
+txManager := outboxpgx.NewTxManager(pool)
+store := outboxpgx.NewStore(pool)
 
-## Наблюдаемость (Observability) и Grafana
+err := txManager.WithinTransaction(ctx, func(txCtx context.Context) error {
+    // 1. Mutate your domain table using outboxpgx.TxFromContext(txCtx)
+    // 2. Append the outbox event in the same transaction:
+    return store.Create(txCtx, &outbox.Event{
+        ID:            uuid.NewString(),
+        EventType:     "OrderCreated",
+        Payload:       payload,
+        Status:        outbox.StatusNew,
+        CorrelationID: orderID,
+        Producer:      "order-service",
+    })
+})
 
-Проект включает предварительно настроенный стек мониторинга с Prometheus и Grafana.
+relay := outbox.NewRelay(store, publisher, outbox.RelayConfig{
+    PollInterval:   2 * time.Second,
+    BatchSize:      50,
+    PublishTimeout: 5 * time.Second,
+    StuckTimeout:   2 * time.Minute,
+})
+_ = relay.Run(ctx)
+```
 
-**Дашборд: E2E Order Flow**
-Дашборд Grafana (доступен по адресу `http://localhost:3000`) предоставляет информацию о здоровье и производительности системы в реальном времени:
+### `pkg/inbox` & `pkg/inbox/pgxstore`
 
-1.  **Flow: Published vs Processed** (Левая панель):
-    - **Зеленая линия (Events Published)**: Показывает скорость успешно опубликованных Воркером событий в Kafka.
-    - **Желтая линия (Orders Processed)**: Показывает скорость заказов, потребленных и обработанных Консьюмером.
-    - **Инсайт**: В идеале эти линии должны идти близко друг к другу. Увеличивающийся разрыв указывает на отставание Консьюмера или задержки в Kafka.
+- **Idempotent consumer processor (`inbox.Processor`)**: atomically inserts `(consumer, event_id)` and runs your handler inside one transaction; duplicate deliveries return `(false, nil)` without re-running side effects, and handler failures roll back both the domain write and the inbox record.
+- **Context-aware retry (`inbox.Retry`)**: bounded exponential backoff that exits immediately on context cancellation.
 
-2.  **Chaos: Simulated Failures** (Правая панель):
-    - **Столбцы**: Представляют количество симулированных ошибок, сгенерированных Воркером.
-    - **Инсайт**: В Воркере жестко запрограммирована 20% вероятность сбоя для симуляции нестабильности распределенной системы (например, недоступность брокера). Эта панель отслеживает, как часто происходят эти "события хаоса".
+```go
+processor := inbox.NewProcessor(txManager, inboxpgx.NewStore(pool), "payment-service")
 
-## Технический стек (Tech Stack)
-- Go 1.21+
-- PostgreSQL
-- Redis
-- Kafka
-- Prometheus / Grafana
-- HashiCorp Vault / External Secrets Operator
-- Docker / Kubernetes
+processed, err := processor.Process(ctx, inbox.Event{
+    EventID:       msg.ID,
+    EventType:     msg.Type,
+    CorrelationID: msg.CorrelationID,
+}, func(txCtx context.Context) error {
+    // Side effects here run at most once for (consumer, event_id).
+    return nil
+})
+```
 
-## Ключевые достижения (Achievements)
+---
 
-Проект демонстрирует реализацию решений из опыта разработки высоконагруженных систем (>500 тыс. транзакций/день):
+## Running the Reference Stack
 
-1.  **Оптимизация БД**:
-    - Индексы и анализ планов запросов (Explain Analyze).
-    - *Результат*: Снижение времени отклика API с 380 мс до 95 мс в пиковые периоды.
+### Prerequisites
 
-2.  **Кэширование (Redis)**:
-    - Кэширование корзины и данных о доступности товаров с TTL.
-    - Реализована защита от **Cache Stampede** и событийная инвалидация.
-    - *Результат*: Снижение нагрузки на PostgreSQL на 60%.
+- **Go 1.26+** (for local builds and tests)
+- **Docker & Docker Compose** (for the full PostgreSQL + Kafka + Redis + Prometheus + Grafana stack)
 
-3.  **Надежность и Отказоустойчивость**:
-    - **API Idempotency**: Обработка `Idempotency-Key` для защиты от дублирующих запросов на создание заказа.
-    - **Transactional Outbox**: Гарантия доставки событий (Kafka) без потерь.
-    - **Smart Consumer**: Дедупликация на стороне воркера (inbox_events table), Retry с Exponential Backoff и Dead Letter Queue (DLQ).
-    - **Worker Scaling**: Реализован паттерн **Claim Check** (`FOR UPDATE SKIP LOCKED`), позволяющий запускать любое количество реплик воркера без гонок данных.
-    - *Результат*: Снижение ручных корректировок данных на 85%.
+### Quickstart
 
-4.  **Архитектура**:
-    - Динамическое ценообразование (имитация через конфигурацию правил).
-    - Выгрузка отчетов (скелет ETL процесса).
-    - **Логирование**: Внедрен **ELK Stack** (Elasticsearch, Logstash/Filebeat, Kibana) для централизованного сбора структурных логов (JSON).
+```bash
+cp config.example.yaml config.yaml
+docker compose up --build -d
+```
 
+Optional: set `DEMO_STEP_DELAY=2s` on worker/consumer services if you want to watch saga transitions step by step in the UI.
 
+### Example API Requests
 
-## Начало работы (Getting Started)
+```bash
+# Health check
+curl http://localhost:8080/health
 
-1.  **Запуск всего проекта (Backend + Frontend + Infra)**:
-    ```bash
-    make up
-    ```
-    Скрипт `scripts/start.sh`:
-    - поднимает инфраструктуру через Docker Compose (Postgres/Redis/Kafka + observability)
-    - собирает Go-бинарники в `bin/`
-    - применяет миграции (в т.ч. saga-таблицы/колонки)
-    - запускает локально сервисы: `api`, `worker`, `consumer` (order-service), `payment-service`, `ticket-service`
-    - запускает фронт (Vite)
+# Create an order (idempotent via Idempotency-Key)
+curl -X POST http://localhost:8080/orders \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: demo-order-001" \
+  -d '{
+    "user_id": "11111111-1111-1111-1111-111111111111",
+    "amount": 150.00,
+    "from": "MOW",
+    "to": "LED",
+    "date": "2026-06-01",
+    "time": "10:00",
+    "airline": "DemoAir"
+  }'
 
-    Полезные адреса:
-    - Frontend: `http://localhost:5173`
-    - API: `http://localhost:8080`
-    - Grafana: `http://localhost:3000` (пароль по умолчанию: `admin`)
+# Inspect saga progress (order + outbox + inbox + payment + ticket)
+curl http://localhost:8080/orders/<ORDER_ID>/workflow
+```
 
-    Опционально (файловая конфигурация):
-    ```bash
-    cp config.example.yaml config.yaml
-    ```
+---
 
-2.  **Остановка**:
-    ```bash
-    make down
-    ```
+## Development & Verification
 
-3.  **Ручной запуск сервисов (если нужно)**:
-    ```bash
-    go run cmd/api/main.go
-    go run cmd/worker/main.go
-    # Чтобы не ждать обработки старых сообщений в Kafka, можно стартовать с latest
-    # (внутри start.sh это выставляется автоматически).
-    export KAFKA_START_OFFSET=latest
-    KAFKA_GROUP_ID=order-service go run cmd/consumer/main.go
-    KAFKA_GROUP_ID=payment-service go run cmd/payment/main.go
-    KAFKA_GROUP_ID=ticket-service go run cmd/ticket/main.go
-    ```
+```bash
+make check      # go vet, go test -race, golangci-lint, go build
+make test       # unit tests with race detector
+make security   # govulncheck + gosec
+```
 
-4.  **Управление секретами (Kubernetes)**:
-    Проект поддерживает интеграцию с Vault для безопасного хранения секретов.
-    
-    *Установка платформы (Vault + ESO):*
-    ```bash
-    make k8s-platform
-    ```
-    
-    *Настройка секретов (Синхронизация):*
-    ```bash
-    make k8s-secrets
-    ```
+## Project Layout
 
-    Перед запуском k8s-части замените `REPLACE_ME` в `k8s/platform/vault.yaml` и `k8s/secrets/secret-store.yaml`.
+```text
+pkg/
+  outbox/           # Broker-agnostic transactional outbox relay & contracts
+    pgxstore/       # PostgreSQL (pgx/v5) FOR UPDATE SKIP LOCKED store & TxManager
+  inbox/            # Idempotent consumer processor & context-aware retry
+    pgxstore/       # PostgreSQL (pgx/v5) ON CONFLICT DO NOTHING inbox store
+cmd/
+  api/              # REST API + Redis idempotency middleware
+  worker/           # Outbox relay worker (Kafka publisher + Prometheus metrics)
+  payment/          # Payment saga participant
+  ticket/           # Ticket saga participant
+  consumer/         # Order state updater
+internal/           # Domain models, use cases, HTTP/gRPC/Kafka/Postgres/Redis wiring
+migrations/         # PostgreSQL schema (orders, outbox, inbox_events, payments, tickets)
+k8s/                # Kubernetes deployment, HPA, Vault + External Secrets manifests
+frontend/           # React + Vite interactive saga visualizer
+```
+
+## Contributing & Security
+
+- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+- To report a vulnerability, see [SECURITY.md](SECURITY.md).
+- Released under the [MIT License](LICENSE).

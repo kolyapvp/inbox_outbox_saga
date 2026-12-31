@@ -4,11 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	"project/internal/domain/inbox"
-	"project/internal/domain/outbox"
-	"project/internal/domain/payment"
-	"project/internal/domain/ticket"
-	"project/internal/infrastructure/postgres"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/inbox"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/outbox"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/payment"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/ticket"
 )
 
 type WorkflowDTO struct {
@@ -19,20 +18,36 @@ type WorkflowDTO struct {
 	Ticket  *ticket.Ticket   `json:"ticket,omitempty"`
 }
 
+type OutboxCorrelationLister interface {
+	ListByCorrelationID(ctx context.Context, correlationID string) ([]*outbox.Event, error)
+}
+
+type InboxCorrelationLister interface {
+	ListByCorrelationID(ctx context.Context, correlationID string) ([]*inbox.Event, error)
+}
+
+type PaymentGetter interface {
+	GetByOrderID(ctx context.Context, orderID string) (*payment.Payment, error)
+}
+
+type TicketGetter interface {
+	GetByOrderID(ctx context.Context, orderID string) (*ticket.Ticket, error)
+}
+
 type GetWorkflow struct {
-	orderRepo   *postgres.OrderRepository
-	outboxRepo  *postgres.OutboxRepository
-	inboxRepo   *postgres.InboxRepository
-	paymentRepo *postgres.PaymentRepository
-	ticketRepo  *postgres.TicketRepository
+	orderRepo   OrderGetter
+	outboxRepo  OutboxCorrelationLister
+	inboxRepo   InboxCorrelationLister
+	paymentRepo PaymentGetter
+	ticketRepo  TicketGetter
 }
 
 func NewGetWorkflow(
-	orderRepo *postgres.OrderRepository,
-	outboxRepo *postgres.OutboxRepository,
-	inboxRepo *postgres.InboxRepository,
-	paymentRepo *postgres.PaymentRepository,
-	ticketRepo *postgres.TicketRepository,
+	orderRepo OrderGetter,
+	outboxRepo OutboxCorrelationLister,
+	inboxRepo InboxCorrelationLister,
+	paymentRepo PaymentGetter,
+	ticketRepo TicketGetter,
 ) *GetWorkflow {
 	return &GetWorkflow{
 		orderRepo:   orderRepo,
@@ -49,7 +64,7 @@ func (uc *GetWorkflow) Execute(ctx context.Context, orderID string) (*WorkflowDT
 		return nil, fmt.Errorf("get order: %w", err)
 	}
 
-	order := &OrderDTO{
+	dto := &OrderDTO{
 		ID:          dbOrder.ID,
 		UserID:      dbOrder.UserID,
 		TotalAmount: dbOrder.TotalAmount,
@@ -83,7 +98,7 @@ func (uc *GetWorkflow) Execute(ctx context.Context, orderID string) (*WorkflowDT
 	}
 
 	return &WorkflowDTO{
-		Order:   order,
+		Order:   dto,
 		Outbox:  outboxEvents,
 		Inbox:   inboxEvents,
 		Payment: p,

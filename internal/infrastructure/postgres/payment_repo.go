@@ -2,9 +2,10 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
-	"project/internal/domain/payment"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/payment"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -52,7 +53,7 @@ func (r *PaymentRepository) GetByOrderID(ctx context.Context, orderID string) (*
 	var p payment.Payment
 	err := r.pool.QueryRow(ctx, sql, orderID).Scan(&p.ID, &p.OrderID, &p.Status, &p.Amount, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("get payment by order_id: %w", err)

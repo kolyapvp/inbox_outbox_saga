@@ -2,9 +2,12 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"project/internal/domain/order"
 
+	"github.com/kolyapvp/inbox_outbox_saga/internal/domain/order"
+
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -31,7 +34,6 @@ func (r *OrderRepository) Create(ctx context.Context, o *order.Order) error {
 		)
 	`
 
-	// Check for transaction in context
 	var executor interface {
 		Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	} = r.pool
@@ -44,7 +46,6 @@ func (r *OrderRepository) Create(ctx context.Context, o *order.Order) error {
 		o.ID, o.UserID, o.Status, o.TotalAmount,
 		nullIfEmptyText(o.FromCity), nullIfEmptyText(o.ToCity), o.TravelDate, nullIfEmptyText(o.TravelTime), nullIfEmptyText(o.Airline),
 		o.CreatedAt, o.UpdatedAt)
-
 	if err != nil {
 		return fmt.Errorf("insert order: %w", err)
 	}
@@ -73,7 +74,7 @@ func (r *OrderRepository) UpdateStatus(ctx context.Context, id string, status st
 	}
 
 	if cmdTag.RowsAffected() == 0 {
-		return fmt.Errorf("order not found")
+		return fmt.Errorf("order %s: %w", id, ErrNotFound)
 	}
 
 	return nil
@@ -100,6 +101,9 @@ func (r *OrderRepository) GetByID(ctx context.Context, id string) (*order.Order,
 		&o.CreatedAt, &o.UpdatedAt,
 	)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("order %s: %w", id, ErrNotFound)
+		}
 		return nil, fmt.Errorf("get order by id: %w", err)
 	}
 

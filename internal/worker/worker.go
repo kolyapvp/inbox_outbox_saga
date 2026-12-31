@@ -2,10 +2,10 @@ package worker
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"time"
 
-	"project/internal/config"
+	"github.com/kolyapvp/inbox_outbox_saga/internal/config"
 )
 
 type Worker struct {
@@ -19,9 +19,8 @@ func New(cfg *config.Config) *Worker {
 }
 
 func (w *Worker) Run(ctx context.Context) error {
-	log.Println("Worker started")
+	slog.Info("worker started")
 
-	// Simulate work loop
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
@@ -30,8 +29,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			// Process events from Kafka or DB
-			log.Println("Worker processing...")
+			slog.Info("worker heartbeat")
 		}
 	}
 }

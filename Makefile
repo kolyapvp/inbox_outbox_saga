@@ -1,4 +1,4 @@
-.PHONY: up down run run-worker
+.PHONY: up down build test lint vet security check k8s-platform k8s-secrets
 
 up:
 	@./scripts/start.sh
@@ -6,8 +6,23 @@ up:
 down:
 	@./scripts/stop.sh
 
+build:
+	go build ./...
+
 test:
-	go test ./...
+	go test -race -count=1 ./...
+
+vet:
+	go vet ./...
+
+lint:
+	golangci-lint run ./...
+
+security:
+	govulncheck ./...
+	gosec ./...
+
+check: vet test lint build
 
 k8s-platform:
 	@echo "Installing ESO..."
@@ -25,4 +40,3 @@ k8s-secrets:
 	kubectl wait --for=condition=ready pod -l app=vault --timeout=60s
 	@echo "Writing secret to Vault (Dev Mode)..."
 	kubectl exec deploy/vault -- vault kv put secret/project/config POSTGRES_PASSWORD=secret_password_from_vault
-
