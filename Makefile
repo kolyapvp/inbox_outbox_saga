@@ -1,4 +1,4 @@
-.PHONY: up down build test lint vet security check k8s-platform k8s-secrets
+.PHONY: up down build test test-integration lint vet security check k8s-platform k8s-secrets
 
 up:
 	@./scripts/start.sh
@@ -11,6 +11,9 @@ build:
 
 test:
 	go test -race -count=1 ./...
+
+test-integration:
+	go test -race -count=1 -tags=integration -v ./pkg/...
 
 vet:
 	go vet ./...

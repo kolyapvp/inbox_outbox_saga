@@ -139,9 +139,17 @@ curl http://localhost:8080/orders/<ORDER_ID>/workflow
 ## Development & Verification
 
 ```bash
-make check      # go vet, go test -race, golangci-lint, go build
-make test       # unit tests with race detector
-make security   # govulncheck + gosec
+make check             # go vet, go test -race, golangci-lint, go build
+make test              # unit tests with race detector
+make test-integration  # PostgreSQL pgxstore integration tests (requires DATABASE_URL)
+make security          # govulncheck + gosec
+```
+
+Run the standalone outbox + inbox example against any migrated PostgreSQL database:
+
+```bash
+DATABASE_URL="postgres://user:password@localhost:5432/project_db?sslmode=disable" \
+  go run ./examples/basic
 ```
 
 ## Project Layout
@@ -152,6 +160,8 @@ pkg/
     pgxstore/       # PostgreSQL (pgx/v5) FOR UPDATE SKIP LOCKED store & TxManager
   inbox/            # Idempotent consumer processor & context-aware retry
     pgxstore/       # PostgreSQL (pgx/v5) ON CONFLICT DO NOTHING inbox store
+examples/
+  basic/            # Runnable outbox -> inbox PostgreSQL example (no Kafka required)
 cmd/
   api/              # REST API + Redis idempotency middleware
   worker/           # Outbox relay worker (Kafka publisher + Prometheus metrics)
